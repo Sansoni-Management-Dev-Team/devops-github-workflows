@@ -1,0 +1,131 @@
+name: Add NS Record
+description: UPSERTs a delegation NS record into a parent Route53 hosted zone, using the records produced by get-ns-records. Requires AWS credentials for the account that owns the parent zone.
+
+inputs:
+  records:
+    description: JSON array of zones from get-ns-records (outputs.records)
+    required: true
+  parent-zone-name:
+    description: Parent public hosted zone name, e.g. nationalsalescentre.com.au
+    required: true
+  zone-key:
+    description: Key of the zone to propagate (required if records has more than one zone; auto-selected if only one)
+    required: false
+    default: ""
+  ttl:
+    description: TTL in seconds for the NS record
+    required: false
+    default: "172800"
+  wait-for-sync:
+    description: Whether to wait until the change reaches INSYNC
+    required: false
+    default: "false"
+
+outputs:
+  change-id:
+    description: Route53 change ID
+    value: ${{ steps.upsert.outputs.change-id }}
+  record-name:
+    description: Name of the NS record that was upserted
+    value: ${{ steps.upsert.outputs.record-name }}
+
+runs:
+  using: composite
+  steps:
+    - name: Upsert NS record
+      id: upsert
+      shell: bash
+      env:
+        RECORDS: ${{ inputs.records }}
+        PARENT_ZONE_NAME: ${{ inputs.parent-zone-name }}
+        ZONE_KEY: ${{ inputs.zone-key }}
+        TTL: ${{ inputs.ttl }}
+      run: |
+        set -euo pipefail
+
+        if ! echo "$RECORDS" | jq -e 'type == "array" and length > 0' > /dev/null 2>&1; then
+          echo "::error::records must be a non-empty JSON array (from get-ns-records)"
+          exit 1
+        fi
+        if ! [[ "$TTL" =~ ^[0-9]+$ ]]; then
+          echo "::error::ttl must be a positive integer (got '${TTL}')"
+          exit 1
+        fi
+
+        echo "NS records loaded:"
+        echo "$RECORDS" | jq -r '.[] | "  \(.name)", (.name_servers[] | "    NS  \(.)")'
+        echo
+
+        # Select the zone to propagate
+        if [ "$(echo "$RECORDS" | jq 'length')" -eq 1 ]; then
+          selected=$(echo "$RECORDS" | jq -c '.[0]')
+        elif [ -z "$ZONE_KEY" ]; then
+          echo "::error::Multiple zones found in records. Set zone-key to one of: $(echo "$RECORDS" | jq -r 'map("\(.key) (\(.name))") | join(", ")')"
+          exit 1
+        else
+          selected=$(echo "$RECORDS" | jq -c --arg k "$ZONE_KEY" 'map(select(.key == $k)) | .[0] // empty')
+          if [ -z "$selected" ]; then
+            echo "::error::No zone with key '${ZONE_KEY}' found in records"
+            exit 1
+          fi
+        fi
+
+        record_name=$(echo "$selected" | jq -r '.name')
+
+        # Look up the parent zone ID (Route53 stores names with a trailing dot)
+        search_name="${PARENT_ZONE_NAME%.}."
+        echo "Looking up hosted zone ID for: ${PARENT_ZONE_NAME}"
+        zone_ids=$(aws route53 list-hosted-zones \
+          --query "HostedZones[?Name=='${search_name}' && Config.PrivateZone==\`false\`].Id" \
+          --output json)
+        count=$(echo "$zone_ids" | jq 'length')
+        if [ "$count" -eq 0 ]; then
+          echo "::error::No public hosted zone found with name: ${PARENT_ZONE_NAME}"
+          exit 1
+        elif [ "$count" -gt 1 ]; then
+          echo "::error::Multiple public hosted zones found with name ${PARENT_ZONE_NAME}: $(echo "$zone_ids" | jq -c '.')"
+          exit 1
+        fi
+        zone_id=$(echo "$zone_ids" | jq -r '.[0] | split("/") | last')
+        echo "Found hosted zone ID: ${zone_id}"
+
+        change_batch=$(echo "$selected" | jq -c --argjson ttl "$TTL" '{
+          Changes: [{
+            Action: "UPSERT",
+            ResourceRecordSet: {
+              Name: .name,
+              Type: "NS",
+              TTL: $ttl,
+              ResourceRecords: (.name_servers | map({Value: .}))
+            }
+          }]
+        }')
+
+        echo
+        echo "UPSERT NS record:"
+        echo "  Parent zone : ${PARENT_ZONE_NAME} (${zone_id})"
+        echo "  Record name : ${record_name}"
+        echo "  NS values   : $(echo "$selected" | jq -r '.name_servers | join(", ")')"
+        echo "  TTL         : ${TTL}"
+
+        result=$(aws route53 change-resource-record-sets \
+          --hosted-zone-id "$zone_id" \
+          --change-batch "$change_batch" \
+          --output json)
+
+        change_id=$(echo "$result" | jq -r '.ChangeInfo.Id | split("/") | last')
+        echo
+        echo "Done. Change ID: ${change_id}  Status: $(echo "$result" | jq -r '.ChangeInfo.Status')"
+
+        echo "change-id=${change_id}" >> "$GITHUB_OUTPUT"
+        echo "record-name=${record_name}" >> "$GITHUB_OUTPUT"
+
+    - name: Wait for change to sync
+      if: inputs.wait-for-sync == 'true'
+      shell: bash
+      env:
+        CHANGE_ID: ${{ steps.upsert.outputs.change-id }}
+      run: |
+        set -euo pipefail
+        aws route53 wait resource-record-sets-changed --id "$CHANGE_ID"
+        echo "Change ${CHANGE_ID} is INSYNC"

@@ -1,0 +1,62 @@
+name: Get NS Records
+description: Reads hosted zone NS records from a Terragrunt module's output and exposes them as JSON for add-ns-record. Requires Terragrunt/OpenTofu (see terrgrunt-tofu) and AWS credentials for the account that owns the zones.
+
+inputs:
+  working-directory:
+    description: Path to the Terragrunt module that manages the hosted zones (e.g. applications/modules/route53/hosted_zone)
+    required: true
+  output-name:
+    description: Name of the Terragrunt output holding the hosted zones map ({key => {name, name_servers}})
+    required: false
+    default: hosted_zones
+  record-file:
+    description: Optional path to also write the records JSON to (e.g. for upload-artifact)
+    required: false
+    default: ""
+
+outputs:
+  records:
+    description: 'Compact JSON array of zones: [{"key": "...", "name": "...", "name_servers": ["..."]}]'
+    value: ${{ steps.get.outputs.records }}
+
+runs:
+  using: composite
+  steps:
+    - name: Get NS records from Terragrunt output
+      id: get
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        OUTPUT_NAME: ${{ inputs.output-name }}
+        RECORD_FILE: ${{ inputs.record-file }}
+        TG_NON_INTERACTIVE: "true"
+      run: |
+        set -euo pipefail
+
+        echo "Running terragrunt output in: $(pwd)"
+        tg_output=$(terragrunt output -json)
+
+        # `output -json` wraps each value as {"value": ..., "type": ..., "sensitive": ...}
+        # Strip trailing dots from zone names and name servers.
+        records=$(echo "$tg_output" | jq -c --arg name "$OUTPUT_NAME" '
+          (.[$name] // {}) | (if has("value") then .value else . end) // {}
+          | to_entries
+          | map({
+              key: .key,
+              name: (.value.name | rtrimstr(".")),
+              name_servers: (.value.name_servers | map(rtrimstr(".")))
+            })')
+
+        if [ "$(echo "$records" | jq 'length')" -eq 0 ]; then
+          echo "::error::No zones found in terragrunt output '${OUTPUT_NAME}'"
+          exit 1
+        fi
+
+        echo "$records" | jq -r '.[] | "Zone [\(.key)]: \(.name)", (.name_servers[] | "  NS  \(.)")'
+
+        if [ -n "$RECORD_FILE" ]; then
+          echo "$records" | jq '.' > "$RECORD_FILE"
+          echo "Saved to: ${RECORD_FILE}"
+        fi
+
+        echo "records=${records}" >> "$GITHUB_OUTPUT"
